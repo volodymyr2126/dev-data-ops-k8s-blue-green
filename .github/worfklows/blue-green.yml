@@ -1,0 +1,158 @@
+name: Blue-Green CI/CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: blue-green
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ${{ secrets.DOCKER_USERNAME }}/hello-bluegreen:${{ github.sha }}
+  CLUSTER: bg-cluster
+  ZONE: us-central1-a
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Lint and test
+        working-directory: app
+        run: |
+          pip install -r requirements.txt pytest flake8
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+          pytest
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: ./app
+          push: true
+          tags: ${{ env.IMAGE }}
+
+  deploy:
+    name: Deploy idle color
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      new: ${{ steps.color.outputs.new }}
+      old: ${{ steps.color.outputs.old }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS }}
+
+      - uses: google-github-actions/get-gke-credentials@v3
+        with:
+          cluster_name: ${{ env.CLUSTER }}
+          location: ${{ env.ZONE }}
+
+      - name: Pick the idle color
+        id: color
+        run: |
+          OLD=$(kubectl get service hello --ignore-not-found -o jsonpath='{.spec.selector.version}')
+          if [ "$OLD" = "blue" ]; then NEW=green; else NEW=blue; fi
+          echo "old=$OLD" >> "$GITHUB_OUTPUT"
+          echo "new=$NEW" >> "$GITHUB_OUTPUT"
+          echo "Live: ${OLD:-none}, deploying: $NEW" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy and wait until ready
+        env:
+          COLOR: ${{ steps.color.outputs.new }}
+        run: |
+          sed -e "s|__COLOR__|$COLOR|g" \
+              -e "s|__IMAGE__|$IMAGE|g" \
+              -e "s|__VERSION__|$GITHUB_SHA|g" \
+              k8s/deployment.yaml | kubectl apply -f -
+          kubectl rollout status "deployment/hello-$COLOR" --timeout=180s
+
+      - name: Smoke test before switching
+        env:
+          COLOR: ${{ steps.color.outputs.new }}
+        run: |
+          kubectl port-forward "deployment/hello-$COLOR" 8080:8050 &
+          PF=$!
+          trap 'kill $PF' EXIT
+          curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/ | tee response.txt
+          grep "$GITHUB_SHA" response.txt
+
+  switch:
+    name: Switch traffic
+    needs: deploy
+    runs-on: ubuntu-latest
+    environment: production-switch
+    env:
+      NEW: ${{ needs.deploy.outputs.new }}
+      OLD: ${{ needs.deploy.outputs.old }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS }}
+
+      - uses: google-github-actions/get-gke-credentials@v3
+        with:
+          cluster_name: ${{ env.CLUSTER }}
+          location: ${{ env.ZONE }}
+
+      - name: Point the Service at the new color
+        run: |
+          if [ -z "$(kubectl get service hello --ignore-not-found -o name)" ]; then
+            sed "s|__COLOR__|$NEW|g" k8s/service.yaml | kubectl apply -f -
+          else
+            kubectl patch service hello -p "{\"spec\":{\"selector\":{\"version\":\"$NEW\"}}}"
+          fi
+
+      - name: Verify public endpoint
+        run: |
+          for i in $(seq 1 60); do
+            IP=$(kubectl get service hello -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+            if [ -n "$IP" ] && curl -fsS --max-time 5 "http://$IP/" | grep "$GITHUB_SHA"; then
+              echo "$NEW is live at http://$IP/" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "New version did not respond in time"
+          exit 1
+
+      - name: Roll back on failure
+        if: failure() && env.OLD != ''
+        run: kubectl patch service hello -p "{\"spec\":{\"selector\":{\"version\":\"$OLD\"}}}"
+
+  cleanup:
+    name: Remove old color
+    needs: [deploy, switch]
+    if: needs.deploy.outputs.old != ''
+    runs-on: ubuntu-latest
+    environment: production-cleanup
+    steps:
+      - uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS }}
+
+      - uses: google-github-actions/get-gke-credentials@v3
+        with:
+          cluster_name: ${{ env.CLUSTER }}
+          location: ${{ env.ZONE }}
+
+      - name: Delete old deployment
+        run: kubectl delete deployment "hello-${{ needs.deploy.outputs.old }}" --ignore-not-found
