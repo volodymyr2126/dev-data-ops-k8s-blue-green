@@ -1,7 +1,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: hello-blue
+  name: hello-green
   labels:
     app: hello
 spec:
@@ -9,24 +9,24 @@ spec:
   selector:
     matchLabels:
       app: hello
-      version: blue
+      version: green
   template:
     metadata:
       labels:
         app: hello
-        version: blue
+        version: green
     spec:
       containers:
         - name: hello
-          image: volodymyr2126/hello-bluegreen:255a44e68a70267a6f8dc915ae809bd1b197b472
+          image: volodymyr2126/hello-bluegreen:e8c0787046f2a2fdcd83608501f22fa91c00fcc1
           ports:
             - name: http
               containerPort: 8050
           env:
             - name: APP_COLOR
-              value: "blue"
+              value: "green"
             - name: APP_VERSION
-              value: "255a44e68a70267a6f8dc915ae809bd1b197b472"
+              value: "e8c0787046f2a2fdcd83608501f22fa91c00fcc1"
           readinessProbe:
             httpGet:
               path: /
