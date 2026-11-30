@@ -8,7 +8,7 @@ app = Flask(__name__)
 def hello():
     version = os.getenv("APP_VERSION", "dev")
     color = os.getenv("APP_COLOR", "none")
-    return f"Hello World! color={color} version={version}\n"
+    return f"Hello, World! color={color} version={version}\n"
 
 
 if __name__ == "__main__":
